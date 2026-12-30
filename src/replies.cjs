@@ -56,6 +56,9 @@ function createReplies({ db, readReplies, replyKey = id => id, missingReceiptRea
     CREATE TABLE IF NOT EXISTS bridge_reply_chunks (
       entry INTEGER NOT NULL REFERENCES bridge_replies(entry), part INTEGER NOT NULL, body TEXT NOT NULL,
       PRIMARY KEY(entry,part)
+    );
+    CREATE TABLE IF NOT EXISTS bridge_thread_state (
+      id INTEGER PRIMARY KEY CHECK(id=1), read_failures INTEGER NOT NULL DEFAULT 0
     )
   `);
   if (!db.prepare('PRAGMA table_info(bridge_replies)').all().some(column => column.name === 'queue_id')) {
@@ -140,6 +143,9 @@ function createReplies({ db, readReplies, replyKey = id => id, missingReceiptRea
     if (closed) throw new Error('Reply worker is closed');
     const deadline = blocking ? Date.now() + turnHoldMs : null;
     if (!sql.run`UPDATE bridge_replies SET state='waiting',block_until=${deadline} WHERE entry=${entry} AND state='registered'`.changes) return false;
+    // A chat already proven unreadable gets one fresh probe before being abandoned again.
+    const inherited = readThreadFailures();
+    if (inherited > 0) sql.run`UPDATE bridge_replies SET thread_read_failures=${inherited} WHERE entry=${entry}`;
     nextPoll = 0;
     pollDelay = pollMs;
     emit('reply_waiting', { entry });
@@ -184,21 +190,35 @@ function createReplies({ db, readReplies, replyKey = id => id, missingReceiptRea
     });
     return historyWorker;
   }
-  function resetThreadReadFailures(entry) {
-    sql.run`UPDATE bridge_replies SET thread_read_failures=0
-      WHERE entry=${entry} AND state='waiting' AND thread_read_failures>0`;
+  // The not-loaded streak belongs to the chat, not to one task, so a new task
+  // checks once instead of repeating the full retry window. One successful read
+  // clears it for every task, including a chat that later becomes readable.
+  function readThreadFailures() {
+    return sql.get`SELECT read_failures FROM bridge_thread_state WHERE id=1`?.read_failures ?? 0;
+  }
+  function setThreadFailures(value) {
+    sql.run`INSERT INTO bridge_thread_state(id,read_failures) VALUES(1,${value})
+      ON CONFLICT(id) DO UPDATE SET read_failures=excluded.read_failures`;
+  }
+  function resetThreadReadFailures() {
+    if (readThreadFailures() === 0) return;
+    setThreadFailures(0);
+    sql.run`UPDATE bridge_replies SET thread_read_failures=0 WHERE state='waiting' AND thread_read_failures>0`;
   }
   function recordHistoryError(waiting, error) {
     if (error?.code !== 'CODEX_THREAD_NOT_LOADED') {
-      for (const { entry } of waiting) resetThreadReadFailures(entry);
+      resetThreadReadFailures();
       emit('reply_read_error', {});
       return;
     }
+    const failures = readThreadFailures() + 1;
+    setThreadFailures(failures);
+    const abandoned = failures >= maxThreadReadFailures;
     for (const { entry } of waiting) {
-      const row = sql.get`UPDATE bridge_replies SET thread_read_failures=thread_read_failures+1,
-        state=CASE WHEN thread_read_failures+1>=${maxThreadReadFailures} THEN 'failed' ELSE state END,
-        block_until=CASE WHEN thread_read_failures+1>=${maxThreadReadFailures} THEN NULL ELSE block_until END,
-        failure_reason=CASE WHEN thread_read_failures+1>=${maxThreadReadFailures} THEN 'thread_history_unavailable' ELSE failure_reason END
+      const row = sql.get`UPDATE bridge_replies SET thread_read_failures=${failures},
+        state=CASE WHEN ${abandoned} THEN 'failed' ELSE state END,
+        block_until=CASE WHEN ${abandoned} THEN NULL ELSE block_until END,
+        failure_reason=CASE WHEN ${abandoned} THEN 'thread_history_unavailable' ELSE failure_reason END
         WHERE entry=${entry} AND state='waiting' RETURNING state,thread_read_failures AS attempt`;
       if (!row) continue;
       const details = { entry, reason: 'thread_not_loaded', attempt: row.attempt };
@@ -220,8 +240,8 @@ function createReplies({ db, readReplies, replyKey = id => id, missingReceiptRea
       }
       if (closed) return;
       if (!(results instanceof Map)) throw new Error('Unexpected reader result');
+      resetThreadReadFailures();
       for (const [index, { entry }] of waiting.entries()) {
-        resetThreadReadFailures(entry);
         const token = keys[index];
         const reason = results.unresolved?.get(token);
         if (results.started?.has(token)) {

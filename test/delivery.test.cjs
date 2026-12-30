@@ -397,6 +397,29 @@ test('only a rejected submission can be manually executed again', async t => {
   assert.match(notices[1], /任务可能已开始/);
 });
 
+test('retry resubmits a rejected task even when its failure notice could not be sent', async t => {
+  const f = fixture(t);
+  const route = { chatType: 'single', chatId: 'owner', senderId: 'owner' };
+  let submissions = 0;
+  const sent = [];
+  const p = f.open({
+    backend: { submit: async () => (++submissions === 1 ? { state: 'rejected' } : { state: 'completed', text: 'done' }) },
+    sendReply: async (_, text) => {
+      if (text.includes('未接受任务')) throw Object.assign(new Error('not sent'), { definitelyUnsent: true });
+      sent.push(text);
+    },
+  });
+  const failed = p.event('reply_failed');
+  p.delivery.enqueue('task', 'run', 'single', route);
+  await failed;
+  const delivered = p.event('reply_sent');
+  assert.match(p.delivery.retryTask('retry', 'task', route), /投递此前被拒绝/);
+  await delivered;
+  assert.equal(submissions, 2);
+  assert.deepEqual(sent, ['done']);
+  assert.match(p.delivery.retryTask('again', 'task', route), /没有可安全重试/);
+});
+
 test('progress storage failures leave the turn and its final reply intact', async t => {
   const f = fixture(t);
   const route = { chatType: 'single', chatId: 'owner', senderId: 'owner' };

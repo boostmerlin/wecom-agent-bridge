@@ -318,7 +318,7 @@ node src/control.cjs stop     # 请求正常停止
 | `Bridge already running.` | 已有实例持有控制套接字。用 `node src/control.cjs status` 查看，必要时 `stop` |
 | 消息进入了错误的项目或聊天 | `/status` 查看目标及来源，再用 `/bind`、`/cwd` 或 `/thread` 调整；检查 `last-target.json` |
 | 长时间没有答复 | 后端开始处理或 Codex 桌面队列确认接收时会回执；`/status` 查看进度；查看 `events.jsonl` 的 `delivery_*`、`cli_exited` |
-| 目标 Codex 聊天不可读 | 连续 10 次收到该聊天的 `thread not loaded` 后停止查询，任务标记为 `thread_history_unavailable`，日志记 `reply_read_abandoned`。到目标聊天确认结果 |
+| 目标 Codex 聊天不可读 | 连续 10 次收到该聊天的 `thread not loaded` 后停止查询，任务标记为 `thread_history_unavailable`，日志记 `reply_read_abandoned`。该聊天的失败计数会保留：之后的新任务只需再遇到一次同样错误就会放弃，直到某次读取成功才会清零。到目标聊天确认结果 |
 | 投递被拒绝 | 常见原因：工作目录不存在、目录与桌面聊天不一致、CLI 启动参数无效。修正后本人发送 `/retry` |
 | 投递或回发结果未知（`uncertain`） | 桥接不会自动重试。先检查目标聊天和企微会话，避免重复执行 |
 | 回发提示授权过期或 850003 | 运行 `wecom-cli auth init` 重新授权，或 `wecom-cli auth show --status` 检查；桥接对临时错误会指数退避自动重试 |

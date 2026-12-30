@@ -368,15 +368,17 @@ function createDelivery({
     db.exec("BEGIN IMMEDIATE");
     try {
       const row = taskState(id, route);
-      if (row?.reply === "failed" && row.part < row.total) {
-        db.prepare("UPDATE bridge_replies SET state='ready',retry_at=0,attempts=0 WHERE entry=?").run(row.entry);
-        answer = "已安排从未发出的分段继续回发。";
-      } else if (row?.delivery === "rejected" && ["registered", "sent", "failed"].includes(row.reply)) {
+      // A rejected submission must be resubmitted even when its failure notice
+      // itself failed to send; resending that notice would not run the task.
+      if (row?.delivery === "rejected" && ["registered", "sent", "failed"].includes(row.reply)) {
         db.prepare("DELETE FROM bridge_reply_chunks WHERE entry=?").run(row.entry);
         db.prepare("UPDATE bridge_replies SET state='registered',total=0,part=0,attempts=0,retry_at=0,failure_reason=NULL WHERE entry=?").run(row.entry);
         db.prepare("DELETE FROM bridge_progress WHERE entry=?").run(row.entry);
         db.prepare("UPDATE messages SET state='queued', retry_dir=? WHERE id=?").run(originalDir, row.entry);
         answer = "已重新安排投递此前被拒绝的任务。";
+      } else if (row?.reply === "failed" && row.part < row.total) {
+        db.prepare("UPDATE bridge_replies SET state='ready',retry_at=0,attempts=0 WHERE entry=?").run(row.entry);
+        answer = "已安排从未发出的分段继续回发。";
       } else {
         answer = "没有可安全重试的失败环节。可用 /status 查看进度。";
       }

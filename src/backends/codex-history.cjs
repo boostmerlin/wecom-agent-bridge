@@ -40,8 +40,11 @@ function openReader(codexPath, workingDir, execute, timeoutMs, diagnosticOptions
       const detail = message.error?.message;
       diagnostics?.error(detail);
       const error = new Error('Codex app-server request failed');
+      // Match loosely on wording, but only for the thread this request targeted.
+      const notLoaded = typeof detail === 'string' &&
+        /thread\s+not\s+loaded\b[^0-9a-f-]*["'`]?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i.exec(detail.trim());
       if (pending.method === 'thread/turns/list' && typeof pending.threadId === 'string' &&
-          typeof detail === 'string' && detail.trim().toLowerCase() === 'thread not loaded: ' + pending.threadId.toLowerCase()) {
+          notLoaded && notLoaded[1].toLowerCase() === pending.threadId.toLowerCase()) {
         error.code = 'CODEX_THREAD_NOT_LOADED';
       }
       pending.reject(error);

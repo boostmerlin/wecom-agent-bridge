@@ -167,6 +167,8 @@ test('reply reader identifies a not-loaded error for its own thread only', async
   const f = fixture(pages);
   pages.set(undefined, { error: { code: -32600, message: 'thread not loaded: ' + threadId } });
   await assert.rejects(f.read([token(1)]), { code: 'CODEX_THREAD_NOT_LOADED' });
+  pages.set(undefined, { error: { code: -32600, message: 'Thread not loaded: "' + threadId.toUpperCase() + '" (deleted)' } });
+  await assert.rejects(f.read([token(1)]), { code: 'CODEX_THREAD_NOT_LOADED' });
   pages.set(undefined, { error: { code: -32600, message: 'thread not loaded: another thread' } });
   await assert.rejects(f.read([token(1)]), error => error.code !== 'CODEX_THREAD_NOT_LOADED');
 });

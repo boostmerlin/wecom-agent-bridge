@@ -175,6 +175,39 @@ test('ten consecutive not-loaded responses stop polling the old task even across
   assert.deepEqual(sent, []);
 });
 
+test('abandonment is remembered per chat until a successful read clears it', async t => {
+  const { events, open, add } = fixture(t);
+  let reads = 0, mode = 'missing';
+  const ctrl = open({
+    readReplies: async keys => {
+      reads++;
+      if (mode === 'ok') return new Map([[keys[0], 'recovered']]);
+      throw Object.assign(new Error('fixture history missing'), { code: 'CODEX_THREAD_NOT_LOADED' });
+    },
+    sendReply: async () => {},
+  });
+  add(ctrl, 1);
+  ctrl.start(1);
+  await until(() => events.filter(e => e.event === 'reply_read_abandoned').length === 1);
+  assert.equal(reads, 10);
+  add(ctrl, 2);
+  ctrl.start(2);
+  await until(() => events.filter(e => e.event === 'reply_read_abandoned').length === 2);
+  assert.equal(reads, 11);
+  assert.equal(events.filter(e => e.event === 'reply_read_abandoned').at(-1).attempt, 11);
+  mode = 'ok';
+  add(ctrl, 3);
+  ctrl.start(3);
+  await until(() => events.some(e => e.event === 'reply_sent'));
+  mode = 'missing';
+  add(ctrl, 4);
+  ctrl.start(4);
+  await until(() => events.some(e => e.event === 'reply_read_error' && e.entry === 4));
+  assert.equal(events.find(e => e.event === 'reply_read_error' && e.entry === 4).attempt, 1);
+  assert.equal(events.filter(e => e.event === 'reply_read_abandoned').length, 2);
+  await ctrl.close();
+});
+
 test('a successful read resets the not-loaded streak and a final answer can still arrive', async t => {
   const { events, open, add } = fixture(t);
   let reads = 0, token;
