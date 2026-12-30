@@ -20,6 +20,7 @@ async function chatTitle(backend, id, { compact = false, allowPreview = true } =
 
 function taskSummary(state) {
   if (!state) return '未找到投递记录';
+  if (state.failureReason === 'thread_history_unavailable') return '投递：结果未知；回复：目标 Codex 聊天不可读，已停止查询';
   const stopped = { turn_interrupted: '已中断', task_cancelled: '已取消', desktop_queue_cancelled: '投递前已取消',
     task_timeout: '执行超时', bridge_stopped: '桥接停止，任务已中断' };
   const delivery = { queued: '本地排队', submitting: state.started ? '正在处理' : '正在投递',

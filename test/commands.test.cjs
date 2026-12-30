@@ -65,6 +65,33 @@ test('task numbers survive upgrade and replay while remaining scoped to the orig
   assert.deepEqual(store.recentTasks(other), []);
 });
 
+test('thread list refresh replaces only one chat snapshot and removes missing entries', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wecom-thread-numbers-'));
+  const previous = new DatabaseSync(path.join(dir, 'commands.sqlite'));
+  const route = { chatType: 'group', chatId: 'one' };
+  const other = { ...route, chatId: 'two' };
+  previous.exec('CREATE TABLE thread_numbers(number INTEGER PRIMARY KEY, chat TEXT NOT NULL, thread_id TEXT NOT NULL, UNIQUE(chat,thread_id))');
+  previous.prepare('INSERT INTO thread_numbers VALUES(?,?,?)').run(3, JSON.stringify(['group', 'one']), 'legacy');
+  previous.close();
+  const store = createCommandStore(dir);
+  t.after(() => { store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  assert.equal(store.threadByNumber(route, 3), 'legacy');
+  const refresh = (messageId, chat, ids) => store.plan(messageId, () => {
+    store.replaceThreadNumbers(chat, ids);
+    return { reply: 'listed' };
+  });
+  refresh('initial', route, ['first', 'removed']);
+  refresh('other', other, ['another']);
+  assert.equal(store.threadByNumber(route, 3), undefined);
+  assert.throws(() => refresh('invalid', route, [null]), /NOT NULL/);
+  assert.equal(store.threadByNumber(route, 2), 'removed');
+  refresh('filtered', route, ['first']);
+  assert.equal(store.threadByNumber(route, 2), undefined);
+  refresh('empty', route, []);
+  assert.equal(store.threadByNumber(route, 1), undefined);
+  assert.equal(store.threadByNumber(other, 1), 'another');
+});
+
 test('verified WS commands switch the live target in order and acknowledge the original chat', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wecom-cmd-ws-'));
   const src = path.join(root, 'src');
@@ -91,9 +118,13 @@ test('verified WS commands switch the live target in order and acknowledge the o
   } });
   const known = '00000000-0000-4000-8000-000000000001';
   const second = '00000000-0000-4000-8000-000000000002';
+  let listCount = 0;
   inject(path.join(src, 'backends', 'codex-history.cjs'), { listThreads: async ({workingDir}) => {
     assert.equal(workingDir, root);
-    return [{ id:known, name:'当前测试' }, { id:second, name:null }];
+    const rows = [{ id:known, name:'当前测试' }, { id:second, name:null }];
+    const attempt = listCount++;
+    if (attempt === 2) throw new Error('history unavailable');
+    return attempt === 0 ? rows : rows.reverse();
   }, readThread: async ({threadId}) => {
     assert.equal(threadId, second);
     return { id: second, name: '目标聊天' };
@@ -123,6 +154,9 @@ test('verified WS commands switch the live target in order and acknowledge the o
   push('s','/memory 当我说请view时，审查指定 MR，通过后合并');
   push('s','/memory 当我说请view时，审查指定 MR，通过后合并');
   push('list','/threads');
+  push('reordered','/threads');
+  push('failed-list','/threads');
+  push('other-number','/thread 2','me','group-B');
   push('list-denied','/threads','guest');
   push('history-empty','/history');
   push('owner','请view !123');
@@ -143,8 +177,12 @@ test('verified WS commands switch the live target in order and acknowledge the o
   const by = id => messages.find(m => m.id === id);
   assert.equal(messages.filter(m => m.id === 's').length,1);
   assert.equal(by('list').ack,true);
-  assert.ok(by('list').text.includes('【当前】当前测试\n' + known));
-  assert.ok(by('list').text.includes('未命名聊天\n' + second));
+  assert.ok(by('list').text.includes('#1 · 【当前】当前测试\n' + known));
+  assert.ok(by('list').text.includes('#2 · 未命名聊天\n' + second));
+  assert.ok(by('reordered').text.includes('#1 · 未命名聊天\n' + second));
+  assert.ok(by('reordered').text.includes('#2 · 【当前】当前测试\n' + known));
+  assert.match(by('failed-list').text, /读取聊天列表失败/);
+  assert.match(by('other-number').text, /编号.*\/threads/);
   assert.match(by('list-denied').text,/仅限/);
   assert.match(by('history-empty').text,/尚无/);
   assert.equal(by('history').ack, true);
@@ -191,6 +229,10 @@ test('verified WS commands switch the live target in order and acknowledge the o
       timer.unref();
     })]);
   }
+  const numbered = await deliver('switch-number', '/thread 1');
+  assert.equal(numbered.text, by('switch').text);
+  assert.equal((await deliver('switch-number-hash', '/thread #1')).text, numbered.text);
+  assert.equal(status().threadId, second);
   fs.writeFileSync(localFile, JSON.stringify({threadId: second, workingDir: secondDir}));
   fs.writeFileSync(lastFile, JSON.stringify({threadId: second, workingDir: root}));
   assert.equal((await deliver('same-chat-new-dir')).dir, root);

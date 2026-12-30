@@ -37,8 +37,14 @@ function openReader(codexPath, workingDir, execute, timeoutMs, diagnosticOptions
     if (message.id !== pending.id) return;
     if (Object.hasOwn(message, 'result')) pending.resolve(message.result);
     else {
-      diagnostics?.error(message.error?.message);
-      pending.reject(new Error('Codex app-server request failed'));
+      const detail = message.error?.message;
+      diagnostics?.error(detail);
+      const error = new Error('Codex app-server request failed');
+      if (pending.method === 'thread/turns/list' && typeof pending.threadId === 'string' &&
+          typeof detail === 'string' && detail.trim().toLowerCase() === 'thread not loaded: ' + pending.threadId.toLowerCase()) {
+        error.code = 'CODEX_THREAD_NOT_LOADED';
+      }
+      pending.reject(error);
     }
   });
 
@@ -51,7 +57,7 @@ function openReader(codexPath, workingDir, execute, timeoutMs, diagnosticOptions
     const abort = () => pending?.reject(signal.reason);
     try {
       return await new Promise((resolve, reject) => {
-        pending = { id, resolve, reject };
+        pending = { id, method, threadId: params?.threadId, resolve, reject };
         timer = setTimeout(() => reject(new Error('Codex reply read timed out')), timeoutMs);
         signal?.addEventListener('abort', abort, { once: true });
         send({ id, method, params });

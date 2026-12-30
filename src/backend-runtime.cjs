@@ -45,6 +45,7 @@ const eventMessages = {
   reply_failed: '未能将这条消息的答复发回原会话。',
   reply_uncertain: '无法确认企微是否收到回复，已停止重发以避免重复。',
   reply_read_error: '暂时无法读取最终答复，稍后重试。',
+  reply_read_abandoned: '目标 Codex 聊天持续不可读，已停止查询最终答复。',
   reply_storage_error: '读写本地回发记录时出错。',
 };
 
@@ -208,7 +209,7 @@ async function createBackendRuntime({ config, backend, initialTarget, defaults, 
         return;
       }
       if (cmd && route) {
-        let target, reply, unbind = false;
+        let target, reply, threadIds, unbind = false;
         const titleOptions = { allowPreview: route.chatType === 'single' };
         if (localReply !== undefined) reply = localReply;
         else if (cmd.name === 'help') reply = cmd.arg ? '用法：/help' : helpText;
@@ -272,19 +273,27 @@ async function createBackendRuntime({ config, backend, initialTarget, defaults, 
           else {
             try {
               const threads = await backend.listThreads(origin.workingDir, titleOptions);
-              const rows = threads.map(({ id, name }) => {
+              const rows = threads.map(({ id, name }, index) => {
                 const title = name?.trim().replace(/\s+/g, ' ') || '未命名聊天';
-                return (id === origin.threadId ? '【当前】' : '') + title + '\n' + id;
+                return '#' + (index + 1) + ' · ' + (id === origin.threadId ? '【当前】' : '') + title + '\n' + id;
               });
-              reply = rows.length ? origin.workingDir + ' · ' + rows.length + ' 个聊天\n\n' + rows.join('\n\n') :
+              threadIds = threads.map(thread => thread.id);
+              reply = rows.length ? origin.workingDir + ' · ' + rows.length + ' 个聊天\n\n按本次列表编号发送 /thread 加编号切换聊天。\n\n' + rows.join('\n\n') :
                 '当前工作目录没有未归档聊天。';
             } catch { reply = '读取聊天列表失败，请稍后重试 /threads。'; }
           }
         }
         else if (cmd.name === 'new' || cmd.name === 'cwd' || cmd.name === 'thread') {
+          const numbered = cmd.name === 'thread' && /^#?\d+$/.test(cmd.arg);
           try {
             if (cmd.name === 'thread') {
-              const threadId = backend.parseThreadId(cmd.arg);
+              let id = cmd.arg;
+              if (numbered) {
+                const number = Number(cmd.arg.replace(/^#/, ''));
+                id = Number.isSafeInteger(number) ? commands.threadByNumber(route, number) : undefined;
+                if (!id) throw new Error('Unknown thread number');
+              }
+              const threadId = backend.parseThreadId(id);
               const [directory, title] = await Promise.all([
                 backend.getWorkingDir(threadId), chatTitle(backend, threadId, { ...titleOptions, compact: true }),
               ]);
@@ -297,13 +306,17 @@ async function createBackendRuntime({ config, backend, initialTarget, defaults, 
               target = { workingDir, queueKey: randomUUID() };
               reply = '下一条普通消息将开启新聊天。工作目录：' + workingDir;
             }
-          } catch { reply = cmd.name === 'thread' ? '切换失败，请提供本机已有聊天的 ID 或受支持的聊天链接。' :
+          } catch { reply = numbered ? '无法按编号切换聊天，请在本会话发送 /threads 查看可用编号。' :
+              cmd.name === 'thread' ? '切换失败，请提供本机已有聊天的 ID 或受支持的聊天链接。' :
               cmd.name === 'cwd' ? '用法：/cwd 本机已存在的绝对目录' : '用法：/new'; }
         }
-        const plan = commands.plan(message.id, () => ({
-          id: message.id, origin: origin.queueKey, route, requestId, target, unbind, bound: !!binding || cmd.name === 'bind',
-          reply: reply ?? commands.memory(cmd, commands.scope(origin.workingDir, route)),
-        }));
+        const plan = commands.plan(message.id, () => {
+          if (threadIds) commands.replaceThreadNumbers(route, threadIds);
+          return {
+            id: message.id, origin: origin.queueKey, route, requestId, target, unbind, bound: !!binding || cmd.name === 'bind',
+            reply: reply ?? commands.memory(cmd, commands.scope(origin.workingDir, route)),
+          };
+        });
         applyPlan(plan);
       } else if (!cmd) {
         const text = owner && route ? commands.append(message.text, origin.workingDir, route) : message.text;

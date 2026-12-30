@@ -162,6 +162,15 @@ test('reports a recorded interruption for its exact queue client ID even without
   assert.deepEqual([...result.started], ['client:' + token(12)]);
 });
 
+test('reply reader identifies a not-loaded error for its own thread only', async () => {
+  const pages = new Map();
+  const f = fixture(pages);
+  pages.set(undefined, { error: { code: -32600, message: 'thread not loaded: ' + threadId } });
+  await assert.rejects(f.read([token(1)]), { code: 'CODEX_THREAD_NOT_LOADED' });
+  pages.set(undefined, { error: { code: -32600, message: 'thread not loaded: another thread' } });
+  await assert.rejects(f.read([token(1)]), error => error.code !== 'CODEX_THREAD_NOT_LOADED');
+});
+
 test('resolves only the requested thread directory without a preset cwd or loading its turns', async () => {
   const known = path.resolve('example-project');
   const pages = new Map([['thread/read', { result: { thread: { id: threadId, cwd: known } } }]]);

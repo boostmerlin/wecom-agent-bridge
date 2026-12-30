@@ -2,6 +2,7 @@
 
 const { randomBytes } = require('node:crypto');
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+const maxThreadReadFailures = 10;
 const replyCodes = new Set([
   'REPLY_CLI_FAILED', 'REPLY_CLI_UNAVAILABLE', 'REPLY_CONFIG_INVALID', 'REPLY_IDENTITY_CHANGED',
   'REPLY_IDENTITY_UNVERIFIED', 'REPLY_REJECTED', 'REPLY_RESPONSE_UNREADABLE', 'REPLY_ROUTE_INVALID',
@@ -63,6 +64,9 @@ function createReplies({ db, readReplies, replyKey = id => id, missingReceiptRea
   if (!db.prepare('PRAGMA table_info(bridge_replies)').all().some(column => column.name === 'failure_reason')) {
     db.exec('ALTER TABLE bridge_replies ADD COLUMN failure_reason TEXT');
   }
+  if (!db.prepare('PRAGMA table_info(bridge_replies)').all().some(column => column.name === 'thread_read_failures')) {
+    db.exec('ALTER TABLE bridge_replies ADD COLUMN thread_read_failures INTEGER NOT NULL DEFAULT 0');
+  }
   if (!db.prepare('PRAGMA table_info(bridge_progress)').all().some(column => column.name === 'deferred')) {
     db.exec('ALTER TABLE bridge_progress ADD COLUMN deferred INTEGER NOT NULL DEFAULT 0');
   }
@@ -81,6 +85,7 @@ function createReplies({ db, readReplies, replyKey = id => id, missingReceiptRea
     if (sql.run`INSERT INTO bridge_reply_migrations(version) VALUES(1) ON CONFLICT DO NOTHING`.changes) {
       sql.run`UPDATE bridge_replies SET state='waiting', block_until=NULL
         WHERE state='failed' AND total=0 AND part=0 AND attempts=0 AND retry_at=0
+        AND failure_reason IS NOT 'thread_history_unavailable'
         AND NOT EXISTS (SELECT 1 FROM bridge_reply_chunks c WHERE c.entry=bridge_replies.entry)`;
     }
     db.exec('RELEASE bridge_recover_match_failures');
@@ -179,14 +184,44 @@ function createReplies({ db, readReplies, replyKey = id => id, missingReceiptRea
     });
     return historyWorker;
   }
+  function resetThreadReadFailures(entry) {
+    sql.run`UPDATE bridge_replies SET thread_read_failures=0
+      WHERE entry=${entry} AND state='waiting' AND thread_read_failures>0`;
+  }
+  function recordHistoryError(waiting, error) {
+    if (error?.code !== 'CODEX_THREAD_NOT_LOADED') {
+      for (const { entry } of waiting) resetThreadReadFailures(entry);
+      emit('reply_read_error', {});
+      return;
+    }
+    for (const { entry } of waiting) {
+      const row = sql.get`UPDATE bridge_replies SET thread_read_failures=thread_read_failures+1,
+        state=CASE WHEN thread_read_failures+1>=${maxThreadReadFailures} THEN 'failed' ELSE state END,
+        block_until=CASE WHEN thread_read_failures+1>=${maxThreadReadFailures} THEN NULL ELSE block_until END,
+        failure_reason=CASE WHEN thread_read_failures+1>=${maxThreadReadFailures} THEN 'thread_history_unavailable' ELSE failure_reason END
+        WHERE entry=${entry} AND state='waiting' RETURNING state,thread_read_failures AS attempt`;
+      if (!row) continue;
+      const details = { entry, reason: 'thread_not_loaded', attempt: row.attempt };
+      if (row.state === 'failed') {
+        released(entry, 'thread_history_unavailable');
+        emit('reply_read_abandoned', details);
+      } else emit('reply_read_error', details);
+    }
+  }
   async function readHistory(waiting) {
     let progress = false;
     try {
       const keys = waiting.map(row => row.queue_id ? replyKey(row.queue_id) : row.token);
-      const results = await readReplies(keys);
+      let results;
+      try { results = await readReplies(keys); }
+      catch (error) {
+        if (!closed) recordHistoryError(waiting, error);
+        return;
+      }
       if (closed) return;
       if (!(results instanceof Map)) throw new Error('Unexpected reader result');
       for (const [index, { entry }] of waiting.entries()) {
+        resetThreadReadFailures(entry);
         const token = keys[index];
         const reason = results.unresolved?.get(token);
         if (results.started?.has(token)) {
@@ -201,8 +236,10 @@ function createReplies({ db, readReplies, replyKey = id => id, missingReceiptRea
         }
       }
     } catch { emit('reply_read_error', {}); }
-    pollDelay = progress ? pollMs : Math.min(maxPollMs, pollDelay * 2);
-    nextPoll = Date.now() + pollDelay;
+    finally {
+      pollDelay = progress ? pollMs : Math.min(maxPollMs, pollDelay * 2);
+      nextPoll = Date.now() + pollDelay;
+    }
   }
   async function sendNext() {
     const row = sql.get`SELECT r.entry,r.chat_type,r.chat_id,r.sender_id,r.part,r.total,r.attempts,r.failure_reason,c.body

@@ -140,6 +140,59 @@ test('a confirmed interruption releases the delivery hold and replies to the ori
   assert.match(sent[0].text, /Codex.*中断/);
 });
 
+test('ten consecutive not-loaded responses stop polling the old task even across a restart', async t => {
+  const { db, events, open, add } = fixture(t);
+  const released = [], sent = [];
+  let reads = 0;
+  const options = {
+    readReplies: async () => {
+      reads++;
+      throw Object.assign(new Error('fixture history missing'), { code: 'CODEX_THREAD_NOT_LOADED' });
+    },
+    onTurnResolved: (entry, reason) => released.push([entry, reason]),
+    sendReply: async (_, text) => sent.push(text),
+  };
+  const first = open(options);
+  add(first, 1);
+  first.start(1);
+  await until(() => events.some(e => e.event === 'reply_read_error'));
+  await first.close();
+  assert.equal(reads, 1);
+  const second = open(options);
+  await until(() => events.some(e => e.event === 'reply_read_abandoned'));
+  assert.equal(second.hasPendingTurn(), false);
+  assert.deepEqual(released, [[1, 'thread_history_unavailable']]);
+  const row = db.prepare('SELECT state,block_until,failure_reason FROM bridge_replies WHERE entry=1').get();
+  assert.equal(row.state, 'failed');
+  assert.equal(row.block_until, null);
+  assert.equal(row.failure_reason, 'thread_history_unavailable');
+  assert.equal(events.find(e => e.event === 'reply_read_abandoned').entry, 1);
+  assert.equal(events.find(e => e.event === 'reply_read_abandoned').attempt, 10);
+  await second.close();
+  open(options);
+  await delay(75);
+  assert.equal(reads, 10);
+  assert.deepEqual(sent, []);
+});
+
+test('a successful read resets the not-loaded streak and a final answer can still arrive', async t => {
+  const { events, open, add } = fixture(t);
+  let reads = 0, token;
+  const ctrl = open({
+    readReplies: async () => {
+      reads++;
+      if (reads === 10) return new Map();
+      if (reads === 20) return new Map([[token, 'Recovered answer']]);
+      throw Object.assign(new Error('fixture history missing'), { code: 'CODEX_THREAD_NOT_LOADED' });
+    },
+  });
+  token = add(ctrl, 1);
+  ctrl.start(1);
+  await until(() => events.some(e => e.event === 'reply_sent'));
+  assert.equal(reads, 20);
+  assert.ok(!events.some(e => e.event === 'reply_read_abandoned'));
+});
+
 test('authorization logs use safe diagnostics and preserve automatic retry', async t => {
   const { events, open, add } = fixture(t);
   let calls = 0;

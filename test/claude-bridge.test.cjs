@@ -130,7 +130,7 @@ test('Claude bridge routes replies, resumes after restart and isolates Codex sta
   assert.equal(calls[0].resumed, false);
   assert.equal(calls[0].cwd, project);
   assert.match(calls[0].prompt, /\*\*正文\*\*\n\nfirst\n\n\*\*特殊要求\*\*\n- /);
-  assert.equal(await send('/threads', { group: true }), project + ' · 1 个聊天\n\n【当前】未命名聊天\n' + sessionA);
+  assert.equal(await send('/threads', { group: true }), project + ' · 1 个聊天\n\n按本次列表编号发送 /thread 加编号切换聊天。\n\n#1 · 【当前】未命名聊天\n' + sessionA);
   const status = await send('/status', { group: true });
   assert.match(status, /后端：Claude Code\n下一条消息 → Claude 会话 · …0123456789ab/);
   assert.match(status, /上一条任务 → Claude 会话 · …0123456789ab[\s\S]*回复：已回发/);

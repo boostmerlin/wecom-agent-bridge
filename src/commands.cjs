@@ -24,9 +24,9 @@ const helpText = [
   '/status  查看下一条消息的目标和本会话上一条任务',
   '/bind  固定当前目标；/bind <绝对目录>  绑定项目并开启新聊天',
   '/bind off  恢复使用机器人默认目标',
-  '/threads  列出工作目录中的聊天',
+  '/threads  列出工作目录中的聊天和切换编号',
   '/history  列出当前后端最近使用的聊天和工作目录（最多 20 条）',
-  '/thread <ID 或链接>  切换聊天',
+  '/thread <编号、ID 或链接>  切换聊天',
   '/new  新开聊天；/cwd <绝对目录>  换目录并新开聊天',
   '/tasks  查看当前后端在本会话的最近 10 条任务及编号',
   '/retry [编号]  重试指定任务中确定失败的环节，省略编号则操作上一条',
@@ -42,11 +42,15 @@ function chatKey(route) { return JSON.stringify([route.chatType, route.chatId]);
 function createCommandStore(directory) {
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(path.join(directory, 'commands.sqlite'));
+  const threadNumberTable = `CREATE TABLE IF NOT EXISTS thread_numbers (
+    chat TEXT NOT NULL, number INTEGER NOT NULL, thread_id TEXT NOT NULL, PRIMARY KEY(chat,number)
+  )`;
   db.exec(`
     CREATE TABLE IF NOT EXISTS queue_locations (queue_key TEXT PRIMARY KEY, working_dir TEXT NOT NULL, thread_id TEXT);
     CREATE INDEX IF NOT EXISTS queue_by_target ON queue_locations(thread_id,working_dir);
     CREATE TABLE IF NOT EXISTS target_history (queue_key TEXT PRIMARY KEY, used_order INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS bindings (chat TEXT PRIMARY KEY, target TEXT NOT NULL);
+    ${threadNumberTable};
     CREATE TABLE IF NOT EXISTS last_tasks (chat TEXT PRIMARY KEY, msg_id TEXT NOT NULL, target TEXT NOT NULL, media TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS tasks (
       number INTEGER PRIMARY KEY, chat TEXT NOT NULL, msg_id TEXT NOT NULL UNIQUE, target TEXT NOT NULL, media TEXT NOT NULL
@@ -60,6 +64,16 @@ function createCommandStore(directory) {
     CREATE TABLE IF NOT EXISTS plans (id TEXT PRIMARY KEY, data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS workers (queue_key TEXT PRIMARY KEY, target TEXT NOT NULL);
   `);
+  if (db.prepare('PRAGMA table_info(thread_numbers)').all().some(column => column.name === 'chat' && !column.pk)) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(`ALTER TABLE thread_numbers RENAME TO previous_thread_numbers;
+        ${threadNumberTable};
+        INSERT INTO thread_numbers(chat,number,thread_id) SELECT chat,number,thread_id FROM previous_thread_numbers;
+        DROP TABLE previous_thread_numbers;`);
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
   // Seed queues created before directory ownership was recorded. An older queue
   // can contain tasks from multiple directories; each last task keeps its own snapshot.
   db.exec(`INSERT OR IGNORE INTO queue_locations
@@ -74,6 +88,9 @@ function createCommandStore(directory) {
   const notes = db.prepare('SELECT id,name,body FROM notes WHERE scope=? ORDER BY id');
   const recentTasks = db.prepare('SELECT number,msg_id,target,media FROM tasks WHERE chat=? ORDER BY number DESC LIMIT ?');
   const numberedTask = db.prepare('SELECT number,msg_id,target,media FROM tasks WHERE chat=? AND number=?');
+  const clearThreadNumbers = db.prepare('DELETE FROM thread_numbers WHERE chat=?');
+  const addThreadNumber = db.prepare('INSERT INTO thread_numbers(chat,number,thread_id) VALUES(?,?,?)');
+  const numberedThread = db.prepare('SELECT thread_id FROM thread_numbers WHERE chat=? AND number=?');
   function readTask({ number, msg_id, target, media }) {
     return { number, id: msg_id, target: JSON.parse(target), media: JSON.parse(media) };
   }
@@ -108,6 +125,15 @@ function createCommandStore(directory) {
   }
   return {
     memory, scope,
+    replaceThreadNumbers(route, ids) {
+      if (!db.isTransaction) throw new Error('Replace thread numbers inside the command plan transaction');
+      const chat = chatKey(route);
+      clearThreadNumbers.run(chat);
+      ids.forEach((id, index) => addThreadNumber.run(chat, index + 1, id));
+    },
+    threadByNumber(route, number) {
+      return numberedThread.get(chatKey(route), number)?.thread_id;
+    },
     binding(route) {
       const row = db.prepare('SELECT target FROM bindings WHERE chat=?').get(chatKey(route));
       return row && JSON.parse(row.target);
